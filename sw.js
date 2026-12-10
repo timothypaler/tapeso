@@ -1,4 +1,4 @@
-const cacheName = "tap-peso-shell-v3";
+const cacheName = "tap-peso-shell-v4";
 const root = new URL("./", self.location);
 const assets = [
   "./", "./manifest.webmanifest", "./assets/app.js", "./assets/ledger.js", "./assets/institutions.js",
