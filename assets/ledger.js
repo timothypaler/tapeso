@@ -134,7 +134,7 @@ export function paydayWindow(plan, today = localDay()) {
 
 export function dailyBalance(book, category, today = localDay(), window = paydayWindow(book.payday, today)) {
   if (!category?.daily || category.archived || !window) return null;
-  const monthly = book.limits[category.id] ?? null;
+  const monthly = limitsForMonth(book, today.slice(0, 7))[category.id] ?? null;
   const perPayday = category.payPeriodLimit ?? null;
   const limit = perPayday ?? monthly;
   if (limit === null) return null;
@@ -210,15 +210,21 @@ export function newBook() {
   return {
     categories: BASE_CATEGORIES.map(category => ({ ...category, archived: false })),
     limits: emptyLimits(),
+    monthlyLimits: {},
     expenses: [],
     accounts: [],
     deposits: [],
+    transfers: [],
     payday: null,
   };
 }
 
 export function newState() {
-  return { version: 1, mode: "sample", book: newBook() };
+  return { version: 1, mode: "personal", epoch: newId(), book: newBook() };
+}
+
+export function limitsForMonth(book, month) {
+  return book.monthlyLimits?.[month] ?? emptyLimits();
 }
 
 export function checkedBook(raw) {
@@ -270,15 +276,61 @@ export function checkedBook(raw) {
     };
   });
 
-  const limits = emptyLimits();
-  for (const [id, cents] of Object.entries(raw.limits)) {
-    if (!categoryIds.has(id) || !Number.isSafeInteger(cents) || cents < 0 || cents > MAX_CENTS) {
-      throw new Error("The backup contains an invalid budget limit.");
+  const validateLimits = values => {
+    if (!values || typeof values !== "object" || Array.isArray(values)) {
+      throw new Error("The backup contains invalid budget limits.");
     }
-    limits[id] = cents;
+    const limits = emptyLimits();
+    for (const [id, cents] of Object.entries(values)) {
+      if (!categoryIds.has(id) || !Number.isSafeInteger(cents) || cents < 0 || cents > MAX_CENTS) {
+        throw new Error("The backup contains an invalid budget limit.");
+      }
+      limits[id] = cents;
+    }
+    return limits;
+  };
+  const monthlyLimits = {};
+  if (raw.monthlyLimits !== undefined) {
+    if (!raw.monthlyLimits || typeof raw.monthlyLimits !== "object" || Array.isArray(raw.monthlyLimits)) {
+      throw new Error("The backup contains invalid monthly limits.");
+    }
+    for (const [month, values] of Object.entries(raw.monthlyLimits)) {
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error("The backup contains an invalid budget month.");
+      monthlyLimits[month] = validateLimits(values);
+    }
+  } else if (Object.keys(raw.limits).length) {
+    // Legacy limits were recurring. Keep them once, in the month of migration.
+    monthlyLimits[currentMonth()] = validateLimits(raw.limits);
   }
-  return { categories, limits, expenses, accounts, deposits: parseDeposits(raw.deposits ?? [], accountIds),
-    payday: checkedPayday(raw.payday) };
+  const plan = checkedPayday(raw.payday);
+  const window = plan && paydayWindow(plan);
+  const payday = window ? { repeat: "manual", start: window.start, next: window.next } : null;
+  const deposits = parseDeposits(raw.deposits ?? [], accountIds);
+  const transfers = parseTransfers(raw.transfers ?? [], accountIds);
+  const dates = new Map(accounts.map(account => [account.id, account.date]));
+  for (const entry of [...expenses, ...deposits, ...transfers]) {
+    for (const account of entry.from ? [entry.from, entry.to] : [entry.account]) {
+      if (account && entry.date < dates.get(account)) throw new Error("A transaction is dated before its account’s starting balance.");
+    }
+  }
+  return { categories, limits: emptyLimits(), monthlyLimits, expenses, accounts, deposits, transfers, payday };
+}
+
+function parseTransfers(raw, accountIds) {
+  if (!Array.isArray(raw)) throw new Error("The backup contains invalid transfers.");
+  const ids = new Set();
+  return raw.map(entry => {
+    if (!entry || typeof entry.id !== "string" || !idPattern.test(entry.id) || ids.has(entry.id)
+        || !accountIds.has(entry.from) || !accountIds.has(entry.to) || entry.from === entry.to
+        || !validDate(entry.date) || !Number.isSafeInteger(entry.cents) || entry.cents <= 0 || entry.cents > MAX_CENTS
+        || typeof entry.note !== "string" || entry.note.length > 160
+        || !Number.isSafeInteger(entry.created) || entry.created < 0) {
+      throw new Error("The backup contains an invalid transfer.");
+    }
+    ids.add(entry.id);
+    return { id: entry.id, from: entry.from, to: entry.to, date: entry.date,
+      cents: entry.cents, note: entry.note, created: entry.created };
+  });
 }
 
 function parseAccounts(raw) {
@@ -317,55 +369,34 @@ function parseDeposits(raw, accountIds) {
 
 export function readState(storage) {
   const content = storage.getItem(STORAGE_KEY) ?? storage.getItem(oldStorageKey);
-  if (content === null) return newState();
+  if (content === null) {
+    const state = newState();
+    writeState(storage, state);
+    return state;
+  }
   const state = JSON.parse(content);
   if (state?.version !== 1 || !["sample", "personal"].includes(state.mode)) {
     throw new Error("The saved Tap Peso ledger could not be read.");
   }
-  return { version: 1, mode: state.mode, book: checkedBook(state.book) };
+  const next = { version: 1, mode: "personal", epoch: state.epoch ?? "legacy", book: checkedBook(state.book) };
+  // Persist migrations once so a new month cannot repeat a legacy limit or sample.
+  if (!state.book.monthlyLimits || state.mode === "sample" || !state.epoch) writeState(storage, next);
+  return next;
 }
 
 export function writeState(storage, state) {
   storage.setItem(STORAGE_KEY, JSON.stringify(state));
 }
 
-export function sampleBook(month) {
-  const book = newBook();
-  book.limits = {
-    food: 700_000, commute: 300_000, mama: 500_000, bills: 1_000_000, buffer: 300_000
-  };
-  const examples = [
-    [0, "food", 124_500, "Groceries"],
-    [1, "commute", 28_000, "Grab ride"],
-    [2, "mama", 180_000, "Mama’s allowance"],
-    [3, "bills", 318_000, "Electricity bill"],
-    [4, "food", 38_500, "Lunch"],
-    [6, "buffer", 46_000, "Household supplies"],
-    [8, "food", 123_000, "Market run"],
-    [10, "bills", 169_900, "Internet"],
-    [12, "commute", 95_000, "Fuel and parking"],
-    [15, "food", 66_000, "Meals"],
-    [17, "bills", 177_000, "Monthly installment"],
-  ];
-  const anchor = localDate(month === currentMonth() ? localDay() : `${month}-25`);
-  book.accounts = [
-    { id: "sample-bank", institution: "bpi", name: "BPI", date: `${month}-01`, cents: 2_400_000 },
-    { id: "sample-wallet", institution: "gcash", name: "GCash", date: `${month}-01`, cents: 600_000 }
-  ];
-  book.expenses = examples.map(([offset, category, cents, note], index) => {
-    const date = new Date(anchor);
-    date.setDate(Math.max(1, anchor.getDate() - offset));
-    const account = category === "commute" || category === "buffer" ? "sample-wallet" : "sample-bank";
-    return { id: `sample-${index}`, category, cents, note, account, date: localDay(date), created: anchor.valueOf() - index };
-  });
-  if (month === currentMonth()) {
-    book.categories.find(category => category.id === "commute").daily = true;
-    book.payday = makePayday("manual", shiftDay(localDay(), 5), `${month}-01`);
-  }
-  return book;
+export function resetState(storage) {
+  const state = newState();
+  writeState(storage, state);
+  storage.removeItem(oldStorageKey);
+  return state;
 }
 
 export function summarize(book, month) {
+  const limits = limitsForMonth(book, month);
   const expenses = book.expenses.filter(expense => expense.date.startsWith(`${month}-`))
     .sort((a, b) => b.date.localeCompare(a.date) || b.created - a.created);
   const totals = new Map();
@@ -378,7 +409,7 @@ export function summarize(book, month) {
     .filter(category => !category.removed && (!category.archived || totals.has(category.id)))
     .map(category => ({
       ...category, spent: totals.get(category.id) ?? 0,
-      limit: category.archived ? null : book.limits[category.id] ?? null
+      limit: category.archived ? null : limits[category.id] ?? null
     }));
   const planned = entries.filter(category => category.limit !== null);
   const limit = planned.length ? planned.reduce((sum, category) => sum + category.limit, 0) : null;
@@ -386,7 +417,7 @@ export function summarize(book, month) {
 }
 
 export function hasLedger(book) {
-  return Boolean(book.expenses.length || book.accounts.length || Object.keys(book.limits).length || book.payday
+  return Boolean(book.expenses.length || book.accounts.length || Object.keys(book.monthlyLimits ?? {}).length || book.payday
     || book.categories.length !== BASE_CATEGORIES.length
     || book.categories.some((category, index) => category.name !== BASE_CATEGORIES[index]?.name || category.archived || category.daily));
 }
@@ -394,23 +425,40 @@ export function hasLedger(book) {
 export function accountSummary(book, month) {
   const start = `${month}-01`;
   const end = `${shiftMonth(month, 1)}-01`;
-  const accounts = new Map(book.accounts.filter(account => account.date < end)
+  const through = month === currentMonth() ? shiftDay(localDay(), 1) : end;
+  const accounts = new Map(book.accounts.filter(account => account.date < through)
     .map(account => [account.id, { ...account, balance: account.cents }]));
-  let funds = [...accounts.values()].reduce((total, account) => total + account.cents, 0);
+  const starting = [...accounts.values()].filter(account => account.date >= start)
+    .reduce((total, account) => total + account.cents, 0);
+  let added = 0;
+  let spent = 0;
+  let unassignedSpent = 0;
   for (const deposit of book.deposits) {
     const account = accounts.get(deposit.account);
-    if (!account || deposit.date >= end) continue;
+    if (!account || deposit.date >= through) continue;
     account.balance += deposit.cents;
-    funds += deposit.cents;
+    if (deposit.date >= start) added += deposit.cents;
   }
   for (const expense of book.expenses) {
+    if (expense.date >= through) continue;
+    if (expense.date >= start) spent += expense.cents;
     const account = accounts.get(expense.account);
-    if (!account || expense.date >= end) continue;
+    if (!account) {
+      unassignedSpent += expense.cents;
+      continue;
+    }
     account.balance -= expense.cents;
-    if (expense.date < start) funds -= expense.cents;
+  }
+  for (const transfer of book.transfers ?? []) {
+    if (transfer.date >= through) continue;
+    const from = accounts.get(transfer.from);
+    const to = accounts.get(transfer.to);
+    if (from) from.balance -= transfer.cents;
+    if (to) to.balance += transfer.cents;
   }
   const list = [...accounts.values()];
-  return { accounts: list, funds, balance: list.reduce((total, account) => total + account.balance, 0) };
+  return { accounts: list, added, starting, spent, unassignedSpent,
+    balance: list.reduce((total, account) => total + account.balance, 0) };
 }
 
 export function expenseCSV(expenses, categories, accounts = []) {

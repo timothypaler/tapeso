@@ -1,6 +1,6 @@
 import {
-  STORAGE_KEY, TONES, PAYDAY_REPEATS, accountSummary, amountInput, checkedBook, currentMonth, dailyBalance, expenseCSV, fullDate,
-  hasLedger, localDay, money, monthText, newId, newState, parseAmount, percentOf, readState, sampleBook,
+  STORAGE_KEY, TONES, accountSummary, amountInput, checkedBook, currentMonth, dailyBalance, expenseCSV, fullDate,
+  localDay, money, monthText, newId, newState, parseAmount, percentOf, readState, resetState,
   makePayday, paydayWindow, shiftDay, shiftMonth, shortDate, summarize, writeState
 } from "./ledger.js";
 import { INSTITUTION_GROUPS, institutionName } from "./institutions.js";
@@ -23,7 +23,6 @@ const drawnIcons = {
   receipt: '<path d="M5 3h14v18l-3-2-4 2-4-2-3 2V3Zm4 5h6m-6 4h6m-6 4h3"/>',
   shield: '<path d="M12 22s7-3.4 7-10V5l-7-3-7 3v7c0 6.6 7 10 7 10Z"/><path d="m9 12 2 2 4-4"/>',
   tag: '<path d="M4 4h8l8 8a2 2 0 0 1 0 2.8l-5.2 5.2a2 2 0 0 1-2.8 0l-8-8V4Zm4 4h.01"/>',
-  sample: '<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/>',
   lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>',
   download: '<path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/>',
@@ -78,13 +77,13 @@ function initialState() {
   try {
     return readState(localStorage);
   } catch {
-    storageNotice = "Tap Peso couldn’t read your saved budget. You can still view the sample or restore a backup in Settings.";
+    storageNotice = "Tap Peso couldn’t read your saved data. Restore a backup or reset your data in Settings.";
     return newState();
   }
 }
 
 function activeBook() {
-  return state.mode === "sample" ? sampleBook(month) : state.book;
+  return state.book;
 }
 
 function preferredScreen() {
@@ -126,20 +125,15 @@ function meter(spent, limit, isTicket) {
     style="--progress:${percent}%"><span></span></div>`;
 }
 
-function balanceTicket(totals) {
-  const over = totals.remaining !== null && totals.remaining < 0;
-  const label = totals.limit === null ? "Spent this month" : over ? "Over budget" : "Left to spend";
-  const display = money(Math.abs(totals.remaining ?? totals.spent));
-  const budgeted = totals.limit === null
-    ? '<a href="#budgets" data-screen="budgets" class="text-button">Set limits</a>'
-    : `<strong class="money">${money(totals.limit)}</strong>`;
+function balanceTicket(tracked) {
+  const display = money(tracked.balance);
   return `<div class="balance-ticket">
-    <div class="ticket-header"><span>${label}</span>${icon("budgets", true)}</div>
-    <strong class="balance-value money${display.length > 11 ? " is-wide" : ""}${over ? " negative" : ""}">${display}</strong>
-    ${totals.limit !== null ? meter(totals.spent, totals.limit, true) : ""}
+    <div class="ticket-header"><span>Tracked balance</span>${icon("money", true)}</div>
+    <strong class="balance-value money${display.length > 11 ? " is-wide" : ""}${tracked.balance < 0 ? " negative" : ""}">${display}</strong>
+    <p class="field-note">${month === currentMonth() ? "Your balance today" : "Balance at month end"}</p>
     <div class="ticket-stats">
-      <div><span>Spent</span><strong class="money">${money(totals.spent)}</strong></div>
-      <div><span>Budgeted</span>${budgeted}</div>
+      <div><span>Added this month</span><strong class="money positive">+${money(tracked.added)}</strong></div>
+      <div><span>Spent this month</span><strong class="money">${money(tracked.spent)}</strong></div>
     </div>
   </div>`;
 }
@@ -167,7 +161,7 @@ function categoryRow(category, funds) {
       </div>
       ${budgeted ? meter(category.spent, category.limit, false) :
         `<span class="category-note">${category.archived ? "Archived" : "Limit unset"}</span>`}
-      ${share === null ? "" : `<span class="category-share">Spent ${share} of funds</span>`}
+      ${share === null ? "" : `<span class="category-share">${share} of this month’s spending</span>`}
     </div>
   </div>`;
 }
@@ -179,8 +173,7 @@ function expenseRow(expense, category, showDate, account) {
     <span class="expense-title">${escape(title)}</span>
     ${detail ? `<span class="expense-detail">${escape(detail)}</span>` : ""}
     </span><span class="expense-amount money">−${money(expense.cents)}</span>`;
-  return state.mode === "sample" ? `<div class="expense-row">${content}</div>`
-    : `<button class="expense-row" type="button" data-action="edit-expense"
+  return `<button class="expense-row" type="button" data-action="edit-expense"
       data-id="${escape(expense.id)}">${content}</button>`;
 }
 
@@ -189,8 +182,25 @@ function depositRow(deposit, account) {
     <span class="expense-info"><span class="expense-title">${escape(deposit.note || "Money added")}</span>
     <span class="expense-detail">${escape(account.name)} · Money in</span></span>
     <span class="expense-amount positive money">+${money(deposit.cents)}</span>`;
-  return state.mode === "sample" ? `<div class="expense-row">${details}</div>`
-    : `<button type="button" class="expense-row" data-action="edit-deposit" data-id="${escape(deposit.id)}">${details}</button>`;
+  return `<button type="button" class="expense-row" data-action="edit-deposit" data-id="${escape(deposit.id)}">${details}</button>`;
+}
+
+function transferRow(entry, accounts) {
+  return `<button type="button" class="expense-row" data-action="edit-transfer" data-id="${escape(entry.id)}">
+    <span class="category-icon tone-blue">${icon("link", true)}</span>
+    <span class="expense-info"><span class="expense-title">${escape(entry.note || "Transfer")}</span>
+    <span class="expense-detail">${escape(accounts.get(entry.from).name)} → ${escape(accounts.get(entry.to).name)}</span></span>
+    <span class="expense-amount money">${money(entry.cents)}</span></button>`;
+}
+
+function trackingActions(book) {
+  return `<section class="panel tracking-actions" aria-label="Log a transaction">
+    ${book.accounts.length ? `<button class="btn btn-primary" data-action="log">${icon("plus", true)} Expense</button>
+      <button class="btn" data-action="add-deposit">${icon("money", true)} Add money</button>
+      ${book.accounts.length > 1 ? '<button class="btn" data-action="transfer">Transfer</button>' : ""}`
+      : `<div><h2>Start with what you have</h2><p>Add your bank, wallet, or cash balance once. Then log money in and expenses as they happen.</p></div>
+      <button class="btn btn-primary" data-action="add-account">${icon("plus", true)} Add your first account</button>`}
+  </section>`;
 }
 
 function emptyExpenses(filters = false) {
@@ -237,21 +247,18 @@ function overview(book) {
   return `<section class="hero" aria-label="Monthly budget">
     <div class="hero-main">
       ${periodControl()}
-      <h1 class="hero-title">Budget <em>overview</em></h1>
+      <h1 class="hero-title">Your money, <em>clearly.</em></h1>
     </div>
-    ${balanceTicket(totals)}
+    ${balanceTicket(tracked)}
   </section>
-  <a class="panel funds-strip" href="#money" data-screen="money">
-    <span class="category-icon tone-violet">${icon("money", true)}</span>
-    <span class="funds-strip-label">${tracked.accounts.length ? "Tracked balance" : "Track balances by bank or wallet"}</span>
-    <strong class="money">${tracked.accounts.length ? money(tracked.balance) : "Add account"}</strong>
-  </a>
+  ${trackingActions(book)}
+  ${unassignedNotice(tracked)}
   ${month === currentMonth() ? dailyPanel(book) : ""}
   <div class="dashboard-grid">
     <section class="panel">
       ${panelHeading("Category budgets", "budgets", "budgets", "Edit limits")}
-      ${tracked.funds > 0 ? `<p class="panel-caption">${money(tracked.funds)} available this month</p>` : ""}
-      <div class="panel-list">${totals.entries.map(category => categoryRow(category, tracked.funds)).join("")}</div>
+      <p class="panel-caption">${totals.limit === null ? "Optional spending limits for this month." : `${money(totals.limit)} planned · ${money(totals.remaining)} remaining in your plan.`} Limits do not add money.</p>
+      <div class="panel-list">${totals.entries.map(category => categoryRow(category, totals.spent)).join("")}</div>
     </section>
     <section class="panel">
       ${panelHeading("Recent expenses", "receipt", "activity", "View all")}
@@ -261,7 +268,7 @@ function overview(book) {
 }
 
 function filteredExpenses(book) {
-  if (activityType === "money-in") return [];
+  if (activityType && activityType !== "expenses") return [];
   const query = activityQuery.trim().toLocaleLowerCase("en-PH");
   const categoryNames = new Map(book.categories.map(category => [category.id, category.name]));
   const accountNames = new Map(book.accounts.map(account => [account.id, account.name]));
@@ -278,16 +285,23 @@ function activityResults(book) {
   const query = activityQuery.trim().toLocaleLowerCase("en-PH");
   const categories = new Map(book.categories.map(category => [category.id, category]));
   const accounts = new Map(book.accounts.map(account => [account.id, account]));
-  const deposits = activityType === "expenses" || activityCategory ? [] : book.deposits.filter(deposit =>
+  const deposits = (activityType && activityType !== "money-in") || activityCategory ? [] : book.deposits.filter(deposit =>
     deposit.date.startsWith(`${month}-`) && (!query ||
       `${accounts.get(deposit.account).name} ${deposit.note} ${money(deposit.cents)}`.toLocaleLowerCase("en-PH").includes(query)));
-  if (!expenses.length && !deposits.length) {
+  const transfers = (activityType && activityType !== "transfers") || activityCategory ? [] : book.transfers.filter(entry =>
+    entry.date.startsWith(`${month}-`) && (!query ||
+      `${accounts.get(entry.from).name} ${accounts.get(entry.to).name} ${entry.note} ${money(entry.cents)}`.toLocaleLowerCase("en-PH").includes(query)));
+  const openings = activityType || activityCategory ? [] : book.accounts.filter(account =>
+    account.date.startsWith(`${month}-`) && (!query || `${account.name} starting balance ${money(account.cents)}`.toLocaleLowerCase("en-PH").includes(query)));
+  if (!expenses.length && !deposits.length && !transfers.length && !openings.length) {
     return query || activityCategory || activityType
       ? `<div class="empty">${icon("search")}<p>No activity matches those filters.</p></div>`
       : emptyExpenses();
   }
   const entries = [...expenses.map(expense => ({ ...expense, kind: "expense" })),
-    ...deposits.map(deposit => ({ ...deposit, kind: "deposit" }))]
+    ...deposits.map(deposit => ({ ...deposit, kind: "deposit" })),
+    ...transfers.map(entry => ({ ...entry, kind: "transfer" })),
+    ...openings.map(entry => ({ ...entry, kind: "opening", created: 0 }))]
     .sort((a, b) => b.date.localeCompare(a.date) || b.created - a.created);
   const days = new Map();
   for (const entry of entries) {
@@ -300,7 +314,12 @@ function activityResults(book) {
     <strong class="money">${receipts.join(" · ")}</strong></div>
     ${Array.from(days, ([date, list]) => `<section class="activity-day">
       <h2 class="day-heading">${escape(fullDate(date))}</h2>
-      ${list.map(entry => entry.kind === "deposit" ? depositRow(entry, accounts.get(entry.account))
+      ${list.map(entry => entry.kind === "opening" ? `<button class="expense-row" data-action="edit-account" data-id="${escape(entry.id)}">
+        <span class="category-icon tone-violet">${icon("money", true)}</span><span class="expense-info">
+        <span class="expense-title">Starting balance</span><span class="expense-detail">${escape(entry.name)} · Entered once</span></span>
+        <span class="expense-amount money">${money(entry.cents)}</span></button>`
+        : entry.kind === "transfer" ? transferRow(entry, accounts)
+        : entry.kind === "deposit" ? depositRow(entry, accounts.get(entry.account))
         : expenseRow(entry, categories.get(entry.category), false, accounts.get(entry.account))).join("")}
     </section>`).join("")}`;
 }
@@ -320,10 +339,11 @@ function activity(book) {
         <select class="field" id="activity-type">
           <option value="">All activity</option><option value="expenses" ${activityType === "expenses" ? "selected" : ""}>Expenses</option>
           <option value="money-in" ${activityType === "money-in" ? "selected" : ""}>Money added</option>
+          <option value="transfers" ${activityType === "transfers" ? "selected" : ""}>Transfers</option>
         </select>${icon("down", true)}
       </label>` : ""}
       <label class="select-wrap"><span class="sr-only">Filter by category</span>
-        <select class="field" id="activity-category" ${activityType === "money-in" ? "disabled" : ""}><option value="">All categories</option>${options}</select>
+        <select class="field" id="activity-category" ${activityType && activityType !== "expenses" ? "disabled" : ""}><option value="">All categories</option>${options}</select>
         ${icon("down", true)}
       </label>
       <button id="csv-export" type="button" class="btn" data-action="csv"
@@ -335,7 +355,7 @@ function activity(book) {
 
 function budgets(book) {
   const totals = summarize(book, month);
-  const funds = accountSummary(book, month).funds;
+  const funds = totals.limit ?? 0;
   const archived = book.categories.filter(category => category.archived && !category.removed);
   const personal = state.mode === "personal";
   const rows = totals.entries.filter(category => !category.archived).map(category => `<div class="plan-row">
@@ -354,11 +374,11 @@ function budgets(book) {
           value="${category.limit === null ? "" : amountInput(category.limit)}" ${personal ? "" : "disabled"}>
       </label>
       <span class="category-share limit-share" data-funds="${funds}">${category.limit !== null && funds > 0
-        ? `${percentOf(category.limit, funds)} of funds` : ""}</span>
+        ? `${percentOf(category.limit, funds)} of planned limits` : ""}</span>
     </div>
   </div>`).join("");
   return `<div class="page-heading">
-    <div><h1>Budgets</h1><p class="page-desc">Set limits that repeat each month.</p></div>
+    <div><h1>Budgets</h1><p class="page-desc">Optional limits for ${escape(monthText(month))} only. Set each month manually. Limits never add money to your balance.</p></div>
     ${periodControl()}
   </div>
   ${personal ? `<div class="panel payday-strip">
@@ -370,7 +390,7 @@ function budgets(book) {
       <div><h2>Monthly limits</h2><strong class="money">${totals.limit === null ? "No limits set" : money(totals.limit)}</strong></div>
       ${personal ? `<button class="btn" type="button" data-action="add-category">${icon("plus", true)} Add category</button>` : ""}
     </div>
-    <form id="limits-form" novalidate>
+    <form id="limits-form" data-epoch="${escape(state.epoch)}" novalidate>
       <div class="plan-rows">${rows}<p class="form-error" id="limits-error" role="alert" hidden></p></div>
       <div class="plan-footer">
         ${personal ? '<button class="btn btn-primary" type="submit">Save limits</button>'
@@ -398,14 +418,18 @@ function moneyView(book) {
     </div>` : ""}
   </div>`).join("");
   return `<div class="page-heading">
-    <div><h1>Money</h1><p class="page-desc">Balances by bank, wallet, and cash.</p></div>
+    <div><h1>Money</h1><p class="page-desc">Your actual logged balances. Add money whenever you receive it.</p></div>
     ${periodControl()}
   </div>
   <section class="panel money-summary">
     <div><span>Tracked balance</span><strong class="money ${details.balance < 0 ? "negative" : ""}">${money(details.balance)}</strong></div>
-    <div><span>Available this month</span><strong class="money">${money(details.funds)}</strong></div>
-    <p>Monthly percentages use your opening balances plus money added during the month. Choose an account when logging an expense to update its balance.</p>
+    <div><span>Added this month</span><strong class="money positive">+${money(details.added)}</strong></div>
+    <div><span>Spent this month</span><strong class="money">${money(details.spent)}</strong></div>
+    <div><span>Starting balances entered this month</span><strong class="money">${money(details.starting)}</strong></div>
+    <p>Starting balance (once) + money you add − expenses = tracked balance. A new month never adds money. Transfers move money between your accounts.</p>
   </section>
+  ${unassignedNotice(details)}
+  ${book.accounts.length ? trackingActions(book) : ""}
   <section class="panel account-panel">
     <div class="panel-head"><div class="panel-title">${icon("money", true)}<h2>Accounts</h2></div>
       <button class="btn ${details.accounts.length ? "" : "btn-primary"}" type="button"
@@ -413,6 +437,10 @@ function moneyView(book) {
     </div>
     <div class="panel-list">${accounts || '<div class="empty"><p>Add a bank, wallet, or cash balance to track your money.</p></div>'}</div>
   </section>`;
+}
+
+function unassignedNotice(details) {
+  return details.unassignedSpent ? `<p class="notice">${money(details.unassignedSpent)} in past expenses has no account assigned and is not deducted from your tracked balance. Edit those expenses in <a href="#activity" data-screen="activity">Activity</a> to choose the account they were paid from.</p>` : "";
 }
 
 function render() {
@@ -423,10 +451,6 @@ function render() {
     <button type="button" class="btn btn-primary desktop-log" data-action="log">${icon("plus", true)} Log expense</button>
     ${iconButton("settings", "Settings", "settings")}`;
   main.innerHTML = `${storageNotice ? `<p class="notice" role="status">${escape(storageNotice)}</p>` : ""}
-    ${state.mode === "sample" ? `<div class="sample-strip">
-      <span class="sample-label">${icon("sample", true)} Sample data</span>
-      <button class="text-button" type="button" data-action="start">Start my budget</button>
-    </div>` : ""}
     ${({ overview, activity, budgets, money: moneyView })[view](book)}
     <p class="footer-note">${icon("lock", true)} Budget and expenses are stored in this browser.</p>`;
   document.title = view === "overview" ? "Tap Peso" : `${screens.find(screen => screen.id === view).name} · Tap Peso`;
@@ -454,10 +478,16 @@ function dialog(title, content) {
     <h2 id="sheet-title">${escape(title)}</h2>${iconButton("close", "Close", "close-sheet")}
   </div>${content}`;
   if (!sheet.open) sheet.showModal();
+  sheetContent.querySelectorAll("form").forEach(form => { form.dataset.epoch = state.epoch; });
   sheetContent.querySelector("[data-initial-focus]")?.focus({ preventScroll: true });
 }
 
 function expenseDialog(original = null) {
+  if (!state.book.accounts.length && !original) {
+    dialog("Add your first account", `<p class="muted">Enter your bank, wallet, or cash balance once so every expense can update it.</p>
+      <div class="sheet-actions"><button class="btn btn-primary" data-action="add-account">Add account</button></div>`);
+    return;
+  }
   const categories = state.book.categories.filter(category => !category.archived || category.id === original?.category);
   const recentCategory = state.book.expenses.at(-1)?.category;
   const selected = original?.category ?? categories.find(category => category.id === recentCategory)?.id ?? categories[0].id;
@@ -466,7 +496,7 @@ function expenseDialog(original = null) {
     ${icon(category.icon, true)}<span class="choice-name">${escape(category.name)}</span>
   </label>`).join("");
   const accounts = state.book.accounts;
-  const paidFrom = original ? original.account : state.book.expenses.at(-1)?.account;
+  const paidFrom = original ? original.account : state.book.expenses.at(-1)?.account ?? accounts[0]?.id;
   dialog(original ? "Edit expense" : "Log expense", `<form id="expense-form" class="form-stack" data-id="${escape(original?.id ?? "")}">
     <label><span>Amount</span><span class="peso-field"><span aria-hidden="true">₱</span>
       <input class="field money" type="text" name="amount" maxlength="20" inputmode="decimal"
@@ -476,7 +506,7 @@ function expenseDialog(original = null) {
     <fieldset class="category-choices"><legend>Category</legend>${options}</fieldset>
     ${original ? "" : '<p class="daily-hint" id="expense-daily" role="status" hidden></p>'}
     ${accounts.length ? `<label><span>Paid from</span><span class="select-wrap">
-      <select class="field" name="account"><option value="">Leave account unassigned</option>
+      <select class="field" name="account" required><option value="">Choose an account</option>
         ${accountOptions(accounts, paidFrom)}</select>${icon("down", true)}</span></label>` : ""}
     <details class="details-fields" ${original ? "open" : ""}>
       <summary>Note and date</summary>
@@ -524,6 +554,7 @@ function accountDialog(account = null) {
     <label><span>Bank, wallet, or cash</span><span class="select-wrap"><select class="field" name="institution" required>
       <option value="">Choose a source</option>${institutions}</select>${icon("down", true)}</span></label>
     ${amountField("Starting balance", account?.cents ?? null)}
+    <p class="field-note">Enter what is already in this account once. To add new money later, use Add money.</p>
     <label><span>Account name</span><input class="field" name="name" maxlength="48" placeholder="Optional"
       value="${escape(account?.name ?? "")}"></label>
     <label><span>Balance as of</span><input class="field" type="date" name="date" required max="${localDay()}"
@@ -534,8 +565,10 @@ function accountDialog(account = null) {
 }
 
 function depositDialog(deposit = null, selected = null) {
+  if (!state.book.accounts.length) return accountDialog();
   dialog(deposit ? "Edit money added" : "Add money", `<form id="deposit-form" class="form-stack" data-id="${escape(deposit?.id ?? "")}">
     ${amountField("Amount", deposit?.cents ?? null, !deposit)}
+    <p class="field-note">${deposit ? "Edit this one entry to correct it." : "This amount is added to your existing tracked balance once."} Moving money between your accounts? Use Transfer.</p>
     <label><span>Account</span><span class="select-wrap"><select class="field" name="account" required>
       ${accountOptions(state.book.accounts, deposit?.account ?? selected)}</select>${icon("down", true)}</span></label>
     <label><span>Note</span><input class="field" type="text" name="note" maxlength="160" placeholder="Optional"
@@ -547,6 +580,23 @@ function depositDialog(deposit = null, selected = null) {
       ${deposit ? `<button class="btn btn-danger" type="button" data-action="confirm-deposit-delete" data-id="${escape(deposit.id)}">Delete</button>` : ""}
       <button class="btn btn-primary" type="submit">Save money added</button>
     </div>
+  </form>`);
+}
+
+function transferDialog(entry = null) {
+  if (state.book.accounts.length < 2) return accountDialog();
+  dialog(entry ? "Edit transfer" : "Transfer money", `<form id="transfer-form" class="form-stack" data-id="${escape(entry?.id ?? "")}">
+    ${amountField("Amount", entry?.cents ?? null, !entry)}
+    <label><span>From</span><span class="select-wrap"><select class="field" name="from" required>
+      ${accountOptions(state.book.accounts, entry?.from ?? state.book.accounts[0].id)}</select>${icon("down", true)}</span></label>
+    <label><span>To</span><span class="select-wrap"><select class="field" name="to" required>
+      ${accountOptions(state.book.accounts, entry?.to ?? state.book.accounts[1].id)}</select>${icon("down", true)}</span></label>
+    <p class="field-note">Moves money between your accounts. Your total tracked balance stays the same. This is not income or an expense.</p>
+    <label><span>Note</span><input class="field" name="note" maxlength="160" placeholder="Optional" value="${escape(entry?.note ?? "")}"></label>
+    <label><span>Date</span><input class="field" name="date" type="date" required max="${localDay()}" value="${entry?.date ?? localDay()}"></label>
+    <p class="form-error" id="sheet-error" role="alert" hidden></p>
+    <div class="sheet-actions">${entry ? `<button class="btn btn-danger" type="button" data-action="confirm-transfer-delete" data-id="${escape(entry.id)}">Delete</button>` : ""}
+      <button class="btn btn-primary" type="submit">Save transfer</button></div>
   </form>`);
 }
 
@@ -583,13 +633,11 @@ function paydaySummary(plan) {
 function paydayDialog() {
   const plan = state.book.payday;
   const today = localDay();
-  const repeat = plan?.repeat ?? "manual";
   const period = paydayWindow(plan, today);
   const start = period?.start ?? (plan?.next && plan.next <= today ? plan.next : today);
   dialog("Payday plan", `<form id="payday-form" class="form-stack">
-    <label><span>Pay schedule</span><span class="select-wrap"><select class="field" name="repeat">
-      ${PAYDAY_REPEATS.map(rule => `<option value="${rule.value}" ${rule.value === repeat ? "selected" : ""}>${rule.label}</option>`).join("")}
-    </select>${icon("down", true)}</span></label>
+    <input type="hidden" name="repeat" value="manual">
+    <p class="field-note">For daily spending guidance only. This never adds money. Set your next payday manually after each pay period.</p>
     <label data-payday-next><span>Next payday</span><input class="field" name="next" type="date"
       min="${shiftDay(today, 1)}" value="${period?.next ?? shiftDay(today, 1)}" required></label>
     <label data-payday-start><span>Pay period start</span><input class="field" name="start" type="date"
@@ -645,12 +693,38 @@ function settingsDialog() {
       </div>
       <p class="form-error" id="sheet-error" role="alert" hidden></p>
     </section>
-    <div class="sheet-actions">
-      <button type="button" class="btn" data-action="${state.mode === "sample" ? "start" : "sample"}">
-        ${state.mode === "sample" ? "Go to my budget" : "View sample budget"}
-      </button>
-    </div>
+    <section class="settings-card danger-card">
+      <h3>Reset all data</h3>
+      <p>Delete all accounts, balances, expenses, money added, transfers, custom categories, budget limits, and payday settings in this browser. Start again at ₱0.</p>
+      <div class="sheet-actions"><button type="button" class="btn btn-danger" data-action="confirm-reset">Reset all data</button></div>
+    </section>
   </div>`);
+}
+
+function confirmReset() {
+  dialog("Reset all data?", `<form id="reset-form" class="form-stack">
+    <p class="muted">This permanently deletes your TapPeso data in this browser and starts you at ₱0. Export a backup first if you want to keep a copy.</p>
+    <button class="btn" type="button" data-action="backup">${icon("download", true)} Export backup first</button>
+    <label><span>Type RESET to confirm</span><input class="field" name="confirmation" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="RESET"></label>
+    <p class="form-error" id="sheet-error" role="alert" hidden></p>
+    <div class="sheet-actions"><button class="btn" type="button" data-action="settings">Cancel</button>
+      <button class="btn btn-danger" type="submit">Delete everything and start fresh</button></div>
+  </form>`);
+}
+
+async function resetAllData(data) {
+  if (data.get("confirmation") !== "RESET") throw new Error("Type RESET exactly to delete all data.");
+  await withWriteLock(() => {
+    try { state = resetState(localStorage); }
+    catch { throw new Error("Your data could not be reset. Check your browser storage and try again."); }
+    storageNotice = "";
+  });
+  sheet.close();
+  month = currentMonth();
+  activityCategory = activityQuery = activityType = "";
+  editingLimits = false;
+  navigate("overview");
+  flash("All data reset. Your balance is ₱0.");
 }
 
 function setError(id, error) {
@@ -664,15 +738,17 @@ function withWriteLock(operation) {
   return navigator.locks ? navigator.locks.request("tap-peso-ledger", operation) : Promise.resolve().then(operation);
 }
 
-async function changeState(update, backup = null) {
+async function changeState(update, backup = null, expectedEpoch = state.epoch) {
   await withWriteLock(() => {
     let next;
     try {
-      next = backup ? { version: 1, mode: "personal", book: backup } : readState(localStorage);
+      next = backup ? { version: 1, mode: "personal", epoch: newId(), book: backup } : readState(localStorage);
     } catch {
       throw new Error("Tap Peso couldn’t read your saved budget. Check your storage settings or restore a backup.");
     }
+    if (!backup && next.epoch !== expectedEpoch) throw new Error("Your data was reset or restored in another tab. Reopen the form and try again.");
     update?.(next);
+    next.book = checkedBook(next.book);
     try {
       writeState(localStorage, next);
     } catch {
@@ -681,24 +757,6 @@ async function changeState(update, backup = null) {
     state = next;
     storageNotice = "";
   });
-}
-
-async function changeMode(mode, openMoney = false) {
-  try {
-    await changeState(next => { next.mode = mode; });
-    if (sheet.open) sheet.close();
-    activityCategory = "";
-    activityQuery = "";
-    activityType = "";
-    if (openMoney) {
-      navigate("money");
-      accountDialog();
-    } else {
-      navigate(mode === "personal" && !hasLedger(state.book) ? "budgets" : "overview");
-    }
-  } catch (error) {
-    flash(error.message, true);
-  }
 }
 
 function transactionDate(data) {
@@ -735,7 +793,7 @@ async function saveExpense(form, data) {
     if (!next.book.categories.some(entry => entry.id === category && (!entry.archived || original?.category === category))) {
       throw new Error("This category is unavailable. Reopen the expense to choose an active category.");
     }
-    if (account) accountFor(next.book, account, date);
+    accountFor(next.book, account, date);
     const expense = { id, cents, category, note, date, account, created: original?.created ?? Date.now() };
     if (original) next.book.expenses = next.book.expenses.map(entry => entry.id === id ? expense : entry);
     else next.book.expenses.push(expense);
@@ -757,7 +815,8 @@ async function saveAccount(form, data) {
   if (name.length > 48) throw new Error("Use an account name of up to 48 characters.");
   const id = draftId(form);
   await changeState(next => {
-    if ([...next.book.expenses, ...next.book.deposits].some(entry => entry.account === id && entry.date < date)) {
+    if ([...next.book.expenses, ...next.book.deposits, ...next.book.transfers].some(entry =>
+      (entry.account === id || entry.from === id || entry.to === id) && entry.date < date)) {
       throw new Error("Choose a starting date on or before this account’s first recorded transaction.");
     }
     const account = { id, institution, name, date, cents };
@@ -792,6 +851,30 @@ async function saveDeposit(form, data) {
   flash(form.dataset.id ? "Money entry updated." : "Money added.");
 }
 
+async function saveTransfer(form, data) {
+  const cents = parseAmount(data.get("amount"));
+  if (cents === null || cents <= 0) throw new Error("Enter an amount greater than zero.");
+  const date = transactionDate(data);
+  const from = String(data.get("from"));
+  const to = String(data.get("to"));
+  if (from === to) throw new Error("Choose two different accounts.");
+  const note = String(data.get("note")).trim();
+  const id = draftId(form);
+  await changeState(next => {
+    accountFor(next.book, from, date);
+    accountFor(next.book, to, date);
+    const index = next.book.transfers.findIndex(entry => entry.id === id);
+    if (form.dataset.id && index < 0) throw new Error("This transfer has already been deleted.");
+    const entry = { id, from, to, cents, date, note, created: next.book.transfers[index]?.created ?? Date.now() };
+    if (index < 0) next.book.transfers.push(entry);
+    else next.book.transfers[index] = entry;
+  });
+  month = date.slice(0, 7);
+  sheet.close();
+  render();
+  flash(form.dataset.id ? "Transfer updated." : "Money transferred. Total balance unchanged.");
+}
+
 function confirmDelete(id, deposit = false) {
   dialog(deposit ? "Delete money entry?" : "Delete expense?", `<p class="muted">This removes the entry from Activity and updates your totals.</p>
     <p class="form-error" id="sheet-error" role="alert" hidden></p>
@@ -820,11 +903,12 @@ async function saveLimits(data) {
     limits.set(id, cents);
   }
   await changeState(next => {
+    const monthLimits = next.book.monthlyLimits[month] ??= {};
     for (const category of next.book.categories.filter(entry => !entry.archived)) {
       if (!limits.has(category.id)) continue;
       const cents = limits.get(category.id);
-      if (cents === null) delete next.book.limits[category.id];
-      else next.book.limits[category.id] = cents;
+      if (cents === null) delete monthLimits[category.id];
+      else monthLimits[category.id] = cents;
     }
   });
   editingLimits = false;
@@ -906,7 +990,7 @@ async function removeCategory(id) {
     if (!category.archived && next.book.categories.filter(entry => !entry.archived).length === 1) {
       throw new Error("Add another category before removing your last active category.");
     }
-    delete next.book.limits[id];
+    for (const limits of Object.values(next.book.monthlyLimits)) delete limits[id];
     if (next.book.expenses.some(entry => entry.category === id)) {
       category.archived = true;
       category.removed = true;
@@ -1018,17 +1102,14 @@ document.addEventListener("click", async event => {
       case "settings":
         settingsDialog();
         break;
+      case "confirm-reset":
+        confirmReset();
+        break;
       case "payday-plan":
         paydayDialog();
         break;
       case "close-sheet":
         sheet.close();
-        break;
-      case "start":
-      case "start-money":
-      case "sample":
-        control.disabled = true;
-        await changeMode(action === "sample" ? "sample" : "personal", action === "start-money");
         break;
       case "add-account":
         accountDialog();
@@ -1040,6 +1121,27 @@ document.addEventListener("click", async event => {
       }
       case "add-deposit":
         depositDialog(null, id);
+        break;
+      case "transfer":
+        transferDialog();
+        break;
+      case "edit-transfer": {
+        const entry = state.book.transfers.find(entry => entry.id === id);
+        if (entry) transferDialog(entry);
+        else flash("This transfer has been deleted.", true);
+        break;
+      }
+      case "confirm-transfer-delete":
+        dialog("Delete transfer?", `<p class="muted">This reverses the transfer between both accounts. Your total balance stays the same.</p>
+          <p class="form-error" id="sheet-error" role="alert" hidden></p>
+          <div class="sheet-actions"><button class="btn" data-action="edit-transfer" data-id="${escape(id)}">Cancel</button>
+          <button class="btn btn-danger" data-action="delete-transfer" data-id="${escape(id)}">Delete transfer</button></div>`);
+        break;
+      case "delete-transfer":
+        await changeState(next => { next.book.transfers = next.book.transfers.filter(entry => entry.id !== id); });
+        sheet.close();
+        render();
+        flash("Transfer deleted.");
         break;
       case "edit-deposit": {
         const deposit = state.book.deposits.find(entry => entry.id === id);
@@ -1090,7 +1192,7 @@ document.addEventListener("click", async event => {
 
 document.addEventListener("submit", async event => {
   const form = event.target;
-  if (!["expense-form", "limits-form", "category-form", "account-form", "deposit-form", "payday-form"].includes(form.id)) return;
+  if (!["expense-form", "limits-form", "category-form", "account-form", "deposit-form", "transfer-form", "payday-form", "reset-form"].includes(form.id)) return;
   event.preventDefault();
   const button = form.querySelector('[type="submit"]');
   if (button.disabled) return;
@@ -1099,12 +1201,17 @@ document.addEventListener("submit", async event => {
   setError(errorId, "");
   button.disabled = true;
   try {
+    if (form.id !== "reset-form" && form.dataset.epoch && form.dataset.epoch !== readState(localStorage).epoch) {
+      throw new Error("Your data was reset or restored. Close this form and try again.");
+    }
     if (form.id === "expense-form") await saveExpense(form, data);
     if (form.id === "limits-form") await saveLimits(data);
     if (form.id === "category-form") await saveCategory(form.dataset.id, data);
     if (form.id === "account-form") await saveAccount(form, data);
     if (form.id === "deposit-form") await saveDeposit(form, data);
+    if (form.id === "transfer-form") await saveTransfer(form, data);
     if (form.id === "payday-form") await savePayday(data);
+    if (form.id === "reset-form") await resetAllData(data);
   } catch (error) {
     setError(errorId, error.message);
   } finally {
@@ -1122,7 +1229,7 @@ main.addEventListener("input", event => {
     editingLimits = true;
     const cents = parseAmount(event.target.value);
     const percent = cents === null ? null : percentOf(cents, Number(share.dataset.funds));
-    share.textContent = percent ? `${percent} of funds` : "";
+    share.textContent = percent ? `${percent} of planned limits` : "";
   }
 });
 
@@ -1140,7 +1247,7 @@ document.addEventListener("change", event => {
   }
   if (event.target.id === "activity-type") {
     activityType = event.target.value;
-    if (activityType === "money-in") activityCategory = "";
+    if (activityType && activityType !== "expenses") activityCategory = "";
     render();
     document.getElementById("activity-type")?.focus({ preventScroll: true });
   }
@@ -1161,7 +1268,14 @@ window.addEventListener("hashchange", () => {
 });
 window.addEventListener("storage", event => {
   if (event.key !== STORAGE_KEY && event.key !== null) return;
+  const previousEpoch = state.epoch;
   state = initialState();
+  if (state.epoch !== previousEpoch) {
+    sheet.close();
+    editingLimits = false;
+    activityCategory = activityQuery = activityType = "";
+    flash("Data changed in another tab. Showing the latest ledger.");
+  }
   if (!sheet.open && !editingLimits) render();
 });
 
